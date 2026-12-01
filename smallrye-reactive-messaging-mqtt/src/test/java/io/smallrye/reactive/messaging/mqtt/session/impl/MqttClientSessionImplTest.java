@@ -24,6 +24,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.MountableFile;
@@ -40,7 +42,11 @@ import io.smallrye.reactive.messaging.mqtt.session.SessionEvent;
 import io.smallrye.reactive.messaging.mqtt.session.SessionState;
 import io.smallrye.reactive.messaging.mqtt.session.SubscriptionEvent;
 import io.smallrye.reactive.messaging.mqtt.session.SubscriptionState;
+import io.vertx.core.AbstractVerticle;
 import io.vertx.core.Context;
+import io.vertx.core.DeploymentOptions;
+import io.vertx.core.Promise;
+import io.vertx.core.ThreadingModel;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.mqtt.MqttClient;
@@ -209,6 +215,30 @@ class MqttClientSessionImplTest {
         verify(options, times(1)).getPort();
         first.get(5, TimeUnit.SECONDS);
         second.get(5, TimeUnit.SECONDS);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void undeployClosesConnectionStartedInsideVerticle(boolean worker) throws Exception {
+        // Construct outside the deployment so context ownership must be selected when starting.
+        MqttClientSession session = MqttClientSession.create(vertx.getDelegate(), defaultOptions());
+        String deploymentId = vertx.getDelegate().deployVerticle(new AbstractVerticle() {
+            @Override
+            public void start(Promise<Void> startPromise) {
+                session.start().onComplete(startPromise);
+            }
+        }, new DeploymentOptions().setThreadingModel(worker ? ThreadingModel.WORKER : ThreadingModel.EVENT_LOOP))
+                .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        var field = MqttClientSessionImpl.class.getDeclaredField("client");
+        field.setAccessible(true);
+        MqttClient client = (MqttClient) field.get(session);
+        assertThat(client.isConnected()).isTrue();
+        try {
+            vertx.getDelegate().undeploy(deploymentId).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertThat(client.isConnected()).isFalse());
+        } finally {
+            session.stop();
+        }
     }
 
     private Context startSession(MqttClientSession session) throws Exception {
