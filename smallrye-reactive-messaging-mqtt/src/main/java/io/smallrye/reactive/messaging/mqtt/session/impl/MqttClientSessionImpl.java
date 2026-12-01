@@ -110,14 +110,12 @@ public class MqttClientSessionImpl implements MqttClientSession {
         this.reconnectDelay = options.getReconnectDelay().createProvider();
     }
 
-    private synchronized Context sessionContext() {
+    private synchronized void runOnContext(Handler<Void> action) {
         if (this.sessionContext == null) {
-            // Preserve the first caller's deployment lifetime while serializing session mutations.
-            var caller = this.vertx.getOrCreateContext();
-            this.sessionContext = caller.isEventLoopContext() ? caller
-                    : caller.toBuilder().withThreadingModel(ThreadingModel.EVENT_LOOP).build();
+            this.sessionContext = this.vertx.getOrCreateContext().toBuilder().withThreadingModel(ThreadingModel.EVENT_LOOP)
+                    .build();
         }
-        return this.sessionContext;
+        this.sessionContext.runOnContext(action);
     }
 
     @Override
@@ -128,7 +126,7 @@ public class MqttClientSessionImpl implements MqttClientSession {
     @Override
     public Future<Void> start() {
         Promise<Void> promise = Promise.promise();
-        sessionContext().runOnContext(x -> doStart(promise));
+        runOnContext(x -> doStart(promise));
         return promise.future();
     }
 
@@ -139,12 +137,10 @@ public class MqttClientSessionImpl implements MqttClientSession {
 
     @Override
     public Future<Void> stop(Long sessionExpiryInterval) {
+        this.disconnectSessionExpiryInterval = sessionExpiryInterval;
         Promise<Void> promise = Promise.promise();
         try {
-            sessionContext().runOnContext(x -> {
-                this.disconnectSessionExpiryInterval = sessionExpiryInterval;
-                doStop(promise);
-            });
+            runOnContext(x -> doStop(promise));
         } catch (RejectedExecutionException e) {
             // Vert.x has been shutdown, ignore it.
         }
@@ -164,7 +160,7 @@ public class MqttClientSessionImpl implements MqttClientSession {
     @Override
     public Future<Integer> subscribe(String topic, RequestedQoS qos) {
         Promise<Integer> result = Promise.promise();
-        sessionContext().runOnContext(x -> doSubscribe(topic, qos, result));
+        runOnContext(x -> doSubscribe(topic, qos, result));
         return result.future();
     }
 
@@ -180,14 +176,14 @@ public class MqttClientSessionImpl implements MqttClientSession {
         Promise<Integer> result = Promise.promise();
         SubscriptionOptions opts = new SubscriptionOptions(qos, noLocal, retainAsPublished, retainHandling,
                 subscriptionIdentifier);
-        sessionContext().runOnContext(x -> doSubscribe(topic, opts, result));
+        runOnContext(x -> doSubscribe(topic, opts, result));
         return result.future();
     }
 
     @Override
     public Future<Void> unsubscribe(String topic) {
         Promise<Void> result = Promise.promise();
-        sessionContext().runOnContext(x -> doUnsubscribe(topic, result));
+        runOnContext(x -> doUnsubscribe(topic, result));
         return result.future();
     }
 
@@ -319,15 +315,10 @@ public class MqttClientSessionImpl implements MqttClientSession {
 
     @Override
     public Future<Void> authenticate(MqttAuthenticateReasonCode reasonCode, MqttProperties properties) {
-        Promise<Void> result = Promise.promise();
-        sessionContext().runOnContext(x -> {
-            if (this.client != null) {
-                this.client.authenticationExchange(reasonCode, properties).onComplete(result);
-            } else {
-                result.fail("Session is not connected");
-            }
-        });
-        return result.future();
+        if (this.client != null) {
+            return this.client.authenticationExchange(reasonCode, properties);
+        }
+        return Future.failedFuture("Session is not connected");
     }
 
     @Override
@@ -964,7 +955,7 @@ public class MqttClientSessionImpl implements MqttClientSession {
     @Override
     public Future<Integer> publish(String topic, Buffer payload, MqttQoS qosLevel, boolean isDup, boolean isRetain) {
         Promise<Integer> future = Promise.promise();
-        sessionContext().runOnContext(x -> doPublish(topic, payload, qosLevel, isDup, isRetain)
+        runOnContext(x -> doPublish(topic, payload, qosLevel, isDup, isRetain)
                 .onComplete(future));
         return future.future();
     }
@@ -977,7 +968,7 @@ public class MqttClientSessionImpl implements MqttClientSession {
     public Future<Integer> publish(String topic, Buffer payload, MqttQoS qosLevel, boolean isDup, boolean isRetain,
             MqttProperties properties) {
         Promise<Integer> future = Promise.promise();
-        sessionContext().runOnContext(x -> doPublish(topic, payload, qosLevel, isDup, isRetain, properties)
+        runOnContext(x -> doPublish(topic, payload, qosLevel, isDup, isRetain, properties)
                 .onComplete(future));
         return future.future();
     }
