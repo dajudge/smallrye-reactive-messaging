@@ -29,9 +29,11 @@ import io.smallrye.reactive.messaging.mqtt.session.SubscriptionEvent;
 import io.smallrye.reactive.messaging.mqtt.session.SubscriptionOptions;
 import io.smallrye.reactive.messaging.mqtt.session.SubscriptionState;
 import io.vertx.core.AsyncResult;
+import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
+import io.vertx.core.ThreadingModel;
 import io.vertx.core.Vertx;
 import io.vertx.core.VertxException;
 import io.vertx.core.buffer.Buffer;
@@ -49,6 +51,7 @@ public class MqttClientSessionImpl implements MqttClientSession {
     private static final Logger log = Logger.getLogger(MqttClientSessionImpl.class);
 
     private final VertxInternal vertx;
+    private Context sessionContext;
     private final MqttClientSessionOptions options;
 
     // record the subscriptions
@@ -107,6 +110,14 @@ public class MqttClientSessionImpl implements MqttClientSession {
         this.reconnectDelay = options.getReconnectDelay().createProvider();
     }
 
+    private synchronized void runOnContext(Handler<Void> action) {
+        if (this.sessionContext == null) {
+            this.sessionContext = this.vertx.getOrCreateContext().toBuilder().withThreadingModel(ThreadingModel.EVENT_LOOP)
+                    .build();
+        }
+        this.sessionContext.runOnContext(action);
+    }
+
     @Override
     public MqttConnAckMessage getConnAckMessage() {
         return this.connAckMessage;
@@ -115,7 +126,7 @@ public class MqttClientSessionImpl implements MqttClientSession {
     @Override
     public Future<Void> start() {
         Promise<Void> promise = Promise.promise();
-        this.vertx.runOnContext(x -> doStart(promise));
+        runOnContext(x -> doStart(promise));
         return promise.future();
     }
 
@@ -129,7 +140,7 @@ public class MqttClientSessionImpl implements MqttClientSession {
         this.disconnectSessionExpiryInterval = sessionExpiryInterval;
         Promise<Void> promise = Promise.promise();
         try {
-            this.vertx.runOnContext(x -> doStop(promise));
+            runOnContext(x -> doStop(promise));
         } catch (RejectedExecutionException e) {
             // Vert.x has been shutdown, ignore it.
         }
@@ -149,7 +160,7 @@ public class MqttClientSessionImpl implements MqttClientSession {
     @Override
     public Future<Integer> subscribe(String topic, RequestedQoS qos) {
         Promise<Integer> result = Promise.promise();
-        this.vertx.runOnContext(x -> doSubscribe(topic, qos, result));
+        runOnContext(x -> doSubscribe(topic, qos, result));
         return result.future();
     }
 
@@ -165,14 +176,14 @@ public class MqttClientSessionImpl implements MqttClientSession {
         Promise<Integer> result = Promise.promise();
         SubscriptionOptions opts = new SubscriptionOptions(qos, noLocal, retainAsPublished, retainHandling,
                 subscriptionIdentifier);
-        this.vertx.runOnContext(x -> doSubscribe(topic, opts, result));
+        runOnContext(x -> doSubscribe(topic, opts, result));
         return result.future();
     }
 
     @Override
     public Future<Void> unsubscribe(String topic) {
         Promise<Void> result = Promise.promise();
-        this.vertx.runOnContext(x -> doUnsubscribe(topic, result));
+        runOnContext(x -> doUnsubscribe(topic, result));
         return result.future();
     }
 
@@ -944,9 +955,8 @@ public class MqttClientSessionImpl implements MqttClientSession {
     @Override
     public Future<Integer> publish(String topic, Buffer payload, MqttQoS qosLevel, boolean isDup, boolean isRetain) {
         Promise<Integer> future = Promise.promise();
-        this.vertx
-                .runOnContext(x -> doPublish(topic, payload, qosLevel, isDup, isRetain)
-                        .onComplete(future));
+        runOnContext(x -> doPublish(topic, payload, qosLevel, isDup, isRetain)
+                .onComplete(future));
         return future.future();
     }
 
@@ -958,9 +968,8 @@ public class MqttClientSessionImpl implements MqttClientSession {
     public Future<Integer> publish(String topic, Buffer payload, MqttQoS qosLevel, boolean isDup, boolean isRetain,
             MqttProperties properties) {
         Promise<Integer> future = Promise.promise();
-        this.vertx
-                .runOnContext(x -> doPublish(topic, payload, qosLevel, isDup, isRetain, properties)
-                        .onComplete(future));
+        runOnContext(x -> doPublish(topic, payload, qosLevel, isDup, isRetain, properties)
+                .onComplete(future));
         return future.future();
     }
 

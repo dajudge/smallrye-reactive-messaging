@@ -2,11 +2,21 @@ package io.smallrye.reactive.messaging.mqtt.session.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.microprofile.config.ConfigProvider;
 import org.junit.jupiter.api.AfterAll;
@@ -14,6 +24,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.MountableFile;
@@ -24,12 +36,20 @@ import io.smallrye.reactive.messaging.mqtt.MqttTestBase;
 import io.smallrye.reactive.messaging.mqtt.session.ConstantReconnectDelayOptions;
 import io.smallrye.reactive.messaging.mqtt.session.MqttClientSession;
 import io.smallrye.reactive.messaging.mqtt.session.MqttClientSessionOptions;
+import io.smallrye.reactive.messaging.mqtt.session.ReconnectDelayProvider;
 import io.smallrye.reactive.messaging.mqtt.session.RequestedQoS;
 import io.smallrye.reactive.messaging.mqtt.session.SessionEvent;
 import io.smallrye.reactive.messaging.mqtt.session.SessionState;
 import io.smallrye.reactive.messaging.mqtt.session.SubscriptionEvent;
 import io.smallrye.reactive.messaging.mqtt.session.SubscriptionState;
+import io.vertx.core.AbstractVerticle;
+import io.vertx.core.Context;
+import io.vertx.core.DeploymentOptions;
+import io.vertx.core.Promise;
+import io.vertx.core.ThreadingModel;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.internal.VertxInternal;
+import io.vertx.mqtt.MqttClient;
 import io.vertx.mutiny.core.Vertx;
 
 class MqttClientSessionImplTest {
@@ -82,6 +102,154 @@ class MqttClientSessionImplTest {
         reconnect.setDelay(Duration.ofSeconds(1));
         options.setReconnectDelay(reconnect);
         return options;
+    }
+
+    @Test
+    void subscribeAcknowledgementCannotOvertakeRegistration() throws Exception {
+        MqttClientSession session = MqttClientSession.create(vertx.getDelegate(), defaultOptions());
+        Context connectionContext = startSession(session);
+        CompletableFuture<String> unexpectedAck = new CompletableFuture<>();
+        session.sessionStateHandler(event -> {
+            if (event.getCause() != null && event.getCause().getMessage().contains("Unexpected subscription ack")) {
+                unexpectedAck.complete(event.getCause().getMessage());
+            }
+        });
+        var field = MqttClientSessionImpl.class.getDeclaredField("client");
+        field.setAccessible(true);
+        MqttClient client = spy((MqttClient) field.get(session));
+        field.set(session, client);
+        doAnswer(invocation -> {
+            Object sent = invocation.callRealMethod();
+            if (io.vertx.core.Vertx.currentContext() != connectionContext) {
+                // Let the real broker's SUBACK reach the session before attaching the send callback.
+                unexpectedAck.get(5, TimeUnit.SECONDS);
+            }
+            return sent;
+        }).when(client).subscribe(anyMap());
+        var subscribed = ((VertxInternal) vertx.getDelegate()).createWorkerContext()
+                .executeBlocking(() -> session.subscribe("test/early-suback", RequestedQoS.QOS_1))
+                .compose(future -> future).toCompletionStage().toCompletableFuture();
+        await().atMost(5, TimeUnit.SECONDS).until(() -> unexpectedAck.isDone() || subscribed.isDone());
+        assertThat(unexpectedAck.getNow(null)).isNull();
+        assertThat(subscribed.get(5, TimeUnit.SECONDS)).isEqualTo(1);
+    }
+
+    @Test
+    void unsubscribeAcknowledgementCannotOvertakeRegistration() throws Exception {
+        MqttClientSession session = MqttClientSession.create(vertx.getDelegate(), defaultOptions());
+        Context connectionContext = startSession(session);
+        String topic = "test/early-unsuback";
+        session.subscribe(topic, RequestedQoS.QOS_1).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        CompletableFuture<Integer> ackSeen = new CompletableFuture<>();
+        var field = MqttClientSessionImpl.class.getDeclaredField("client");
+        field.setAccessible(true);
+        MqttClient realClient = (MqttClient) field.get(session);
+        var completed = MqttClientSessionImpl.class.getDeclaredMethod("unsubscribeCompleted", Integer.class);
+        completed.setAccessible(true);
+        realClient.unsubscribeCompletionHandler(id -> {
+            try {
+                completed.invoke(session, id);
+                ackSeen.complete(id);
+            } catch (Exception e) {
+                ackSeen.completeExceptionally(e);
+            }
+        });
+        MqttClient client = spy(realClient);
+        field.set(session, client);
+        doAnswer(invocation -> {
+            Object sent = invocation.callRealMethod();
+            if (io.vertx.core.Vertx.currentContext() != connectionContext) {
+                // Let the real UNSUBACK run before the session records this packet ID.
+                ackSeen.get(5, TimeUnit.SECONDS);
+            }
+            return sent;
+        }).when(client).unsubscribe(anyString());
+        var unsubscribed = ((VertxInternal) vertx.getDelegate()).createWorkerContext()
+                .executeBlocking(() -> session.unsubscribe(topic)).compose(future -> future)
+                .toCompletionStage().toCompletableFuture();
+        assertThat(ackSeen.get(5, TimeUnit.SECONDS)).isPositive();
+        // First assert a terminal result, separating this race from the known UNSUBACK success bug.
+        try {
+            unsubscribed.get(3, TimeUnit.SECONDS);
+        } catch (ExecutionException terminalFailure) {
+            // Permit only the separate, existing UNSUBACK success-reporting defect.
+            assertThat(terminalFailure.getCause()).hasMessage("Unable to subscribe");
+        }
+        assertThat(session.getSubscriptionState(topic)).isEqualTo(SubscriptionState.UNSUBSCRIBED);
+    }
+
+    @Test
+    void concurrentStartsCreateOneConnection() throws Exception {
+        var options = spy(defaultOptions());
+        MqttClientSession session = MqttClientSession.create(vertx.getDelegate(), options);
+        var field = MqttClientSessionImpl.class.getDeclaredField("reconnectDelay");
+        field.setAccessible(true);
+        var delay = spy((ReconnectDelayProvider) field.get(session));
+        field.set(session, delay);
+        var entrants = new CountDownLatch(2);
+        var attempts = new CountDownLatch(2);
+        var resetCalls = new AtomicInteger();
+        var internal = (VertxInternal) vertx.getDelegate();
+        var firstCaller = internal.createWorkerContext();
+        var secondCaller = internal.createWorkerContext();
+        doAnswer(invocation -> {
+            Context caller = io.vertx.core.Vertx.currentContext();
+            if ((caller == firstCaller || caller == secondCaller) && resetCalls.incrementAndGet() <= 2) {
+                // Both starts have read running=false; release them together before either sets it.
+                entrants.countDown();
+                if (!entrants.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("Both starts did not enter the pre-running reset");
+                }
+            }
+            return invocation.callRealMethod();
+        }).when(delay).reset();
+        doAnswer(invocation -> {
+            attempts.countDown();
+            return invocation.callRealMethod();
+        }).when(options).getPort();
+        var first = firstCaller.executeBlocking(session::start).compose(f -> f)
+                .toCompletionStage().toCompletableFuture();
+        var second = secondCaller.executeBlocking(session::start).compose(f -> f)
+                .toCompletionStage().toCompletableFuture();
+        await().atMost(5, TimeUnit.SECONDS).until(() -> attempts.getCount() == 0 || (first.isDone() && second.isDone()));
+        verify(options, times(1)).getPort();
+        first.get(5, TimeUnit.SECONDS);
+        second.get(5, TimeUnit.SECONDS);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void undeployClosesConnectionStartedInsideVerticle(boolean worker) throws Exception {
+        // Construct outside the deployment so context ownership must be selected when starting.
+        MqttClientSession session = MqttClientSession.create(vertx.getDelegate(), defaultOptions());
+        String deploymentId = vertx.getDelegate().deployVerticle(new AbstractVerticle() {
+            @Override
+            public void start(Promise<Void> startPromise) {
+                session.start().onComplete(startPromise);
+            }
+        }, new DeploymentOptions().setThreadingModel(worker ? ThreadingModel.WORKER : ThreadingModel.EVENT_LOOP))
+                .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        var field = MqttClientSessionImpl.class.getDeclaredField("client");
+        field.setAccessible(true);
+        MqttClient client = (MqttClient) field.get(session);
+        assertThat(client.isConnected()).isTrue();
+        try {
+            vertx.getDelegate().undeploy(deploymentId).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertThat(client.isConnected()).isFalse());
+        } finally {
+            session.stop();
+        }
+    }
+
+    private Context startSession(MqttClientSession session) throws Exception {
+        CompletableFuture<Context> connected = new CompletableFuture<>();
+        session.sessionStateHandler(event -> {
+            if (event.getSessionState() == SessionState.CONNECTED) {
+                connected.complete(io.vertx.core.Vertx.currentContext());
+            }
+        });
+        session.start().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        return connected.get(5, TimeUnit.SECONDS);
     }
 
     @Test
